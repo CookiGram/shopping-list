@@ -24,6 +24,12 @@ MARKER = ('const CATALOG_REF7 = "%s";' % TOKEN).encode("ascii")
 assert SOURCE.count(MARKER) == 1, "Current SW token must match catalog source ref"
 OLD_SOURCE = SOURCE.replace(MARKER, ('const CATALOG_REF7 = "%s";' % OLD_TOKEN).encode("ascii"))
 assert OLD_SOURCE != SOURCE
+# Exercise the exact local bytes for the newly vendored culinary icons in
+# the browser lifecycle fixture, not the generic SVG stub below.
+CULINARY_ICONS = {
+    f"/assets/icons/{name}": (ROOT / "assets" / "icons" / name).read_bytes()
+    for name in ("avocat.svg", "mayonnaise.svg", "nori.svg", "patate-douce.svg", "pate-a-pizza.svg")
+}
 
 HTML = b'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>CookiList SW update E2E</title></head>
 <body><h1>CookiList SW lifecycle fixture</h1><script>
@@ -50,6 +56,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/manifest.webmanifest":
             body = b'{"name":"CookiList test","short_name":"CookiList","start_url":"/","scope":"/","display":"standalone"}'
             kind = "application/manifest+json"
+        elif path in CULINARY_ICONS:
+            body, kind = CULINARY_ICONS[path], "image/svg+xml"
         elif path.endswith(".svg"):
             body, kind = b'<svg xmlns="http://www.w3.org/2000/svg"/>', "image/svg+xml"
         elif path.endswith(".png"):
@@ -122,7 +130,17 @@ def main():
             page.reload(wait_until="domcontentloaded", timeout=15000)
             assert page.title() == "CookiList SW update E2E", "app shell did not load offline"
             assert fetch_ref(page) == REF, "new catalog unavailable offline"
-            print("PASS: offline navigation and updated catalog snapshot")
+            for path, expected in CULINARY_ICONS.items():
+                actual = page.evaluate(
+                    """async path => {
+                      const response = await fetch(path);
+                      if (!response.ok) throw new Error(`icon HTTP ${response.status}`);
+                      return Array.from(new Uint8Array(await response.arrayBuffer()));
+                    }""",
+                    path,
+                )
+                assert bytes(actual) == expected, f"vendored icon unavailable or changed offline: {path}"
+            print("PASS: offline navigation, updated catalog snapshot and five culinary icons")
             context.set_offline(False)
             context.close()
             browser.close()
