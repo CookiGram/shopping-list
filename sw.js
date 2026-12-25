@@ -43,6 +43,11 @@ const PRECACHE = [
   "./assets/icons/iced-tea-bottle.svg",
   "./assets/icons/greek-yogurt-4pack.svg",
   "./assets/icons/greek-yogurt-1kg.svg",
+  "./assets/icons/avocat.svg",
+  "./assets/icons/mayonnaise.svg",
+  "./assets/icons/nori.svg",
+  "./assets/icons/patate-douce.svg",
+  "./assets/icons/pate-a-pizza.svg",
 ];
 
 self.addEventListener("install", (event) => {
