@@ -37,6 +37,7 @@ import {
   freezeEditable,
   hasEditable,
 } from "./store.js";
+import * as addUndoStore from "./store.js";
 import { mountList, groupItemsByAisle, DEFAULT_ICON_BASE, TAG_EVENT } from "./list.js";
 import {
   initTagBar,
@@ -64,6 +65,15 @@ import {
  * by the UI lane; when it lands, icons resolve with no code change. */
 const ICON_BASE = DEFAULT_ICON_BASE;
 const MAX_SUGGESTION_ROWS = 8;
+
+// Old and new cache-first assets may briefly mix after an update. A previous
+// store module lacks this additive API; keep normal shopping usable then.
+const addUndoSupported = ["trackAddOperation", "getAddUndoState", "undoLastAdd", "invalidateAddUndo"]
+  .every((name) => typeof addUndoStore[name] === "function");
+const trackAddOperation = addUndoSupported ? addUndoStore.trackAddOperation : (run) => run();
+const getAddUndoState = addUndoSupported ? addUndoStore.getAddUndoState : () => ({ removable: 0, protected: 0 });
+const undoLastAdd = addUndoSupported ? addUndoStore.undoLastAdd : () => ({ removed: 0, protected: 0, failed: true });
+const invalidateAddUndo = addUndoSupported ? addUndoStore.invalidateAddUndo : () => {};
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -228,16 +238,18 @@ function activateSuggestion(suggestion) {
     return;
   }
   try {
-    if (suggestion.kind === "free-add") {
-      addItem({ name: suggestion.label, provenance: { source: "custom" } });
-    } else {
-      addItem({
-        name: suggestion.entry?.name ?? suggestion.label,
-        slug: suggestion.slug,
-        variantId: suggestion.variantId,
-        provenance: { source: provenanceForKind(suggestion.entryKind) },
-      });
-    }
+    trackAddOperation(() => {
+      if (suggestion.kind === "free-add") {
+        addItem({ name: suggestion.label, provenance: { source: "custom" } });
+      } else {
+        addItem({
+          name: suggestion.entry?.name ?? suggestion.label,
+          slug: suggestion.slug,
+          variantId: suggestion.variantId,
+          provenance: { source: provenanceForKind(suggestion.entryKind) },
+        });
+      }
+    });
     showToast(`« ${suggestion.label} » ajouté`);
   } catch {
     showToast("Ajout impossible");
@@ -609,6 +621,21 @@ function refreshUndoButton() {
   else btn.setAttribute("disabled", "");
 }
 
+function refreshAddUndoButton() {
+  const panel = document.querySelector("[data-undo-add-panel]");
+  const btn = document.querySelector("[data-undo-add]");
+  const note = document.querySelector("[data-undo-add-note]");
+  if (!panel || !btn || !note) return;
+  const { removable, protected: held } = getAddUndoState();
+  panel.hidden = !removable && !held;
+  btn.hidden = !removable;
+  btn.disabled = !removable;
+  note.textContent = held
+    ? `${held} article${held > 1 ? "s" : ""} modifié${held > 1 ? "s" : ""} ou indisponible${held > 1 ? "s" : ""} : exclu${held > 1 ? "s" : ""} de l’annulation`
+    : "";
+  note.hidden = !held;
+}
+
 /* #9 global validate: the ✓ freezes every editable item at once.
  * Visible only while something remains editable; frozen rows keep
  * check/uncheck and hide their edit controls (see list.js). */
@@ -637,6 +664,19 @@ function wireActions() {
     refreshValidateButton();
     showToast(frozen ? "Liste validée" : "Rien à valider");
   });
+  document.querySelector("[data-undo-add]")?.addEventListener("click", () => {
+    const result = undoLastAdd();
+    if (result.failed) showToast("Annulation non confirmée. Vérifiez la liste.");
+    else {
+      const removed = `${result.removed} article${result.removed > 1 ? "s" : ""} retiré${result.removed > 1 ? "s" : ""}`;
+      const held = result.protected
+        ? ` ; ${result.protected} article${result.protected > 1 ? "s" : ""} non annulé${result.protected > 1 ? "s" : ""}` : "";
+      showToast(result.removed || result.protected ? removed + held : "Rien à annuler");
+    }
+    refreshAddUndoButton();
+    els.search?.focus();
+  });
+  window.addEventListener("pagehide", invalidateAddUndo);
   document.querySelector("[data-undo-check]")?.addEventListener("click", () => {
     let restored = null;
     try {
@@ -824,6 +864,7 @@ function initTransferReceiver() {
   }
   confirm?.addEventListener("click", () => {
     try {
+      invalidateAddUndo();
       const result = applyTransfer(transfer);
       status.textContent = result.alreadyApplied ? "Ce transfert a déjà été ajouté."
         : `${result.added.length} ajouté${result.added.length === 1 ? "" : "s"}, ${result.skipped} doublon${result.skipped === 1 ? " ignoré" : "s ignorés"}.`;
@@ -834,6 +875,7 @@ function initTransferReceiver() {
   cancel?.addEventListener("click", () => { panel.hidden = true; });
   undo?.addEventListener("click", () => {
     try {
+      invalidateAddUndo();
       const count = undoTransfer(transfer.transferId);
       status.textContent = `${count} article${count === 1 ? " retiré" : "s retirés"} de cet import.`;
       undo.hidden = true;
@@ -909,6 +951,7 @@ async function boot() {
     cancel: $("#bulk-add-cancel"),
     getItems,
     addItem,
+    trackOperation: trackAddOperation,
     resolve: resolveVoiceCandidate,
     notify: showToast,
   });
@@ -922,8 +965,10 @@ async function boot() {
     renderHistory();
     renderSuggestions();
     refreshUndoButton();
+    refreshAddUndoButton();
     refreshValidateButton();
   });
+  refreshAddUndoButton();
 }
 
 boot();

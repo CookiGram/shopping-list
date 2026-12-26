@@ -58,6 +58,55 @@ let customStorage = null;
 
 const undoStack = [];
 
+// #56: one explicit add operation (search or confirmed bulk), in memory.
+// Track only exact, persisted new IDs; a merge is never an undo candidate.
+let activeAddUndo = null;
+let lastAddUndo = null;
+
+const protectAddedId = (receipt, id) => {
+  if (receipt?.created.delete(id)) receipt.protected += 1;
+};
+
+const observeAddUndoMutation = (type, detail) => {
+  const receipt = activeAddUndo ?? lastAddUndo;
+  if (!receipt) return;
+  if (type === "items:add") {
+    if (!activeAddUndo) lastAddUndo = null;
+    else if (detail.merged) protectAddedId(receipt, detail.id);
+  } else if (["items:toggle", "items:qty", "items:remove"].includes(type)) {
+    // Once touched, an item stays protected even if edited back to its original value.
+    protectAddedId(receipt, detail.id);
+  } else if (type === "items:freeze") {
+    receipt.protected += receipt.created.size;
+    receipt.created.clear();
+  } else if (["items:clear", "items:clear-checked", "external"].includes(type)) {
+    receipt.created.clear();
+    receipt.protected = 0;
+    lastAddUndo = null;
+  }
+};
+
+/** A synchronous explicit add operation; failed/merged adds cannot reuse a prior receipt. */
+export const trackAddOperation = (run) => {
+  if (activeAddUndo) throw new Error("store: nested add operation");
+  lastAddUndo = null;
+  const receipt = { created: new Map(), protected: 0 };
+  activeAddUndo = receipt;
+  try { return run(); }
+  finally {
+    activeAddUndo = null;
+    lastAddUndo = receipt.created.size || receipt.protected ? receipt : null;
+    emitStoreChange("undo:add");
+  }
+};
+
+/** Context changed: do not leave a stale undo action. */
+export const invalidateAddUndo = () => {
+  if (!lastAddUndo) return;
+  lastAddUndo = null;
+  emitStoreChange("undo:add");
+};
+
 /**
  * Test-only injection (mirrors the `fetchImpl` pattern of catalog.js).
  * Pass `{storage: null}` (or nothing) to restore the default backend.
@@ -65,6 +114,8 @@ const undoStack = [];
 export const configureStore = ({ storage } = {}) => {
   customStorage = storage ?? null;
   undoStack.length = 0;
+  activeAddUndo = null;
+  lastAddUndo = null;
 };
 
 const pruneUndo = (id) => {
@@ -159,6 +210,7 @@ export const writeStoreKey = (key, value) => {
 
 /** Emit a store change event (document-guarded for non-DOM runtimes). */
 export const emitStoreChange = (type, detail = {}) => {
+  observeAddUndoMutation(type, detail);
   if (typeof document === "undefined" || typeof CustomEvent === "undefined") return;
   document.dispatchEvent(new CustomEvent(CHANGE_EVENT, { detail: { type, ...detail } }));
 };
@@ -266,6 +318,7 @@ export const getItem = (id) => {
  * signal on every call. Throws when `name` is blank.
  */
 export const addItem = ({ name, qty = "", slug = null, variantId = null, provenance } = {}) => {
+  if (!activeAddUndo) invalidateAddUndo();
   const cleanName = String(name ?? "").trim();
   if (!cleanName) throw new Error("store.addItem: name is required");
   const cleanQty = normalizeQty(qty);
@@ -298,8 +351,74 @@ export const addItem = ({ name, qty = "", slug = null, variantId = null, provena
   };
   items.push(item);
   writeStoreKey(STORE_KEYS.items, items);
+  if (activeAddUndo) {
+    const matches = readItems().filter((stored) => stored.id === item.id);
+    if (matches.length === 1 && JSON.stringify(matches[0]) === JSON.stringify(item)) {
+      activeAddUndo.created.set(item.id, JSON.stringify(item));
+    }
+  }
   emitStoreChange("items:add", { id: item.id });
   return cloneItem(item);
+};
+
+// Strict undo reads: never use the store's forgiving parse/filter path for a
+// conditional removal. A corrupt/unavailable list is not safe to rewrite.
+const readUndoAddItems = (storage) => {
+  const raw = storage.getItem(STORE_KEYS.items);
+  const items = JSON.parse(raw);
+  if (!Array.isArray(items) || items.some((item) => !item || typeof item.id !== "string"
+      || typeof item.name !== "string")) throw new Error("store: uncertain list");
+  return { raw, items };
+};
+
+const undoAddPlan = (receipt, items) => {
+  const removable = new Set();
+  for (const [id, snapshot] of receipt.created) {
+    const matches = items.filter((item) => item.id === id);
+    if (matches.length === 1 && JSON.stringify(matches[0]) === snapshot) removable.add(id);
+  }
+  return { removable, protected: receipt.protected + receipt.created.size - removable.size };
+};
+
+export const getAddUndoState = () => {
+  if (!lastAddUndo) return { removable: 0, protected: 0 };
+  try {
+    const plan = undoAddPlan(lastAddUndo, readUndoAddItems(storeOf()).items);
+    // An observed mismatch stays protected even if external data later returns
+    // to the old bytes. An uncertain read disables this receipt permanently.
+    for (const id of lastAddUndo.created.keys()) {
+      if (!plan.removable.has(id)) protectAddedId(lastAddUndo, id);
+    }
+    return { removable: plan.removable.size, protected: lastAddUndo.protected };
+  } catch {
+    lastAddUndo.protected += lastAddUndo.created.size;
+    lastAddUndo.created.clear();
+    return { removable: 0, protected: lastAddUndo.protected };
+  }
+};
+
+/** Consume the receipt once, removing only unchanged and unique recorded IDs. */
+export const undoLastAdd = () => {
+  const receipt = lastAddUndo;
+  lastAddUndo = null;
+  if (!receipt) return { removed: 0, protected: 0, failed: false };
+  try {
+    const storage = storeOf();
+    const { raw, items } = readUndoAddItems(storage);
+    const { removable, protected: held } = undoAddPlan(receipt, items);
+    if (!removable.size) return { removed: 0, protected: held, failed: false };
+    const next = JSON.stringify(items.filter((item) => !removable.has(item.id)));
+    // Last synchronous read before the single write; no retry or fallback on failure.
+    if (storage.getItem(STORE_KEYS.items) !== raw) throw new Error("store: list changed");
+    storage.setItem(STORE_KEYS.items, next);
+    if (storage.getItem(STORE_KEYS.items) !== next) throw new Error("store: write not verified");
+    for (const id of removable) pruneUndo(id);
+    return { removed: removable.size, protected: held, failed: false };
+  } catch {
+    return { removed: 0, protected: receipt.protected + receipt.created.size, failed: true };
+  } finally {
+    emitStoreChange("items:undo-add");
+  }
 };
 
 /** Flip `checked`. Returns the updated item, or null when unknown. */
