@@ -96,6 +96,20 @@ Current list:
   every item lacking `frozen`, persists, emits `items:freeze`.
   Absent flag reads as editable (no migration). Frozen items keep
   check/uncheck; their edit controls hide.
+- `trackAddOperation(run)` → result of one synchronous explicit add action
+  (search or confirmed multi-line batch). A previous receipt is replaced even
+  if the action fails or only merges duplicates. Only unique new IDs whose
+  exact stored values can be read back are recorded; no persisted receipt.
+- `getAddUndoState()` → `{removable, protected}`. `undoLastAdd()` consumes
+  the receipt exactly once, removes only matching untouched IDs in a single
+  conditional list write, and returns `{removed, protected, failed}`. A touched
+  ID remains protected even if edited back. No favorites, provenance, history,
+  frequency or transfer ledger writes. The existing reactivation of a checked
+  duplicate and frequency ranking are not reversed. `invalidateAddUndo()`
+  clears this session action on transitions such as confirmed transfers and
+  pagehide. External storage notifications invalidate the action. Like the
+  existing store, localStorage does not provide an atomic compare-and-swap
+  across concurrently writing tabs; uncertain state is refused, not retried.
 - `hasEditable(items)` → bool (pure). True when at least one item
   lacks `frozen`; drives ✓ visibility.
 
@@ -154,6 +168,8 @@ Prefs:
 | `items:toggle` | `{id}` |
 | `items:qty` | `{id}` |
 | `items:remove` | `{id}` |
+| `items:undo-add` | — (one conditional removal or consumed attempt) |
+| `undo:add` | — (session receipt UI changed) |
 | `items:clear-checked` | `{count}` |
 | `items:clear` | `{count}` |
 | `favorites:toggle` | `{key, favorite}` |

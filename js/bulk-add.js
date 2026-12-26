@@ -29,7 +29,7 @@ export function planBulkItems(text, existing = [], resolve = (name) => ({ name }
 
 export function attachBulkAddUI({
   trigger, panel, input, status, preview, confirm, cancel,
-  getItems, addItem, resolve, notify = () => {},
+  getItems, addItem, resolve, trackOperation = (run) => run(), notify = () => {},
 }) {
   if (![trigger, panel, input, status, preview, confirm, cancel].every(Boolean)) return;
   const candidates = () => planBulkItems(input.value, getItems(), resolve);
@@ -70,14 +70,16 @@ export function attachBulkAddUI({
       return;
     }
     let added = 0;
-    for (const item of entries) {
-      try {
-        addItem(item);
-        added += 1;
-      } catch {
-        /* Best-effort, do not lose unsaved text after a partial failure. */
+    trackOperation(() => {
+      for (const item of entries) {
+        try {
+          addItem(item);
+          added += 1;
+        } catch {
+          /* Best-effort, do not lose unsaved text after a partial failure. */
+        }
       }
-    }
+    });
     if (added !== entries.length) {
       refresh();
       notify(`${added} article${added > 1 ? "s" : ""} ajouté${added > 1 ? "s" : ""} ; ${entries.length - added} échec(s)`);
