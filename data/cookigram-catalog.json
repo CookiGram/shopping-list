@@ -3,8 +3,8 @@
     "schema": 1,
     "source": {
       "repo": "https://github.com/CookiGram/cookigram",
-      "ref": "504c57395d7a3f58e4a92949b69c1eeca2a9c298",
-      "fetched_at": "2026-12-26T09:20:36Z",
+      "ref": "bcda5da105d00e858a52a775e8e74f92109ea8ed",
+      "fetched_at": "2026-12-29T10:21:35Z",
       "files": {
         ".gram/ingredients.yaml": {
           "sha256": "5ec5aa401d52e9fbb913f1c839e1c920aa8449366d9de10d2a6d562e6bb878c7",
