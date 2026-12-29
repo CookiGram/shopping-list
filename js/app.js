@@ -50,7 +50,7 @@ import { closeSession, recentItems } from "./history.js";
 import { createRitual, userEssentialCandidates } from "./staples.js";
 import { splitVoiceTranscript, buildVoiceVocabulary } from "./voice.js";
 import { attachBulkAddUI } from "./bulk-add.js";
-import { parseTransferHash, applyTransfer, undoTransfer } from "./transfer.js";
+import { parseTransferHash, applyTransfer, undoTransfer } from "./transfer.js?v=transfer-integrity-1";
 import { showTransferError } from "./transfer-ui.js";
 import {
   essentialChip,
@@ -845,8 +845,20 @@ function initTransferReceiver() {
   if (!transfer) return;
   history.replaceState(null, "", `${location.pathname}${location.search}`);
   panel.hidden = false;
-  const ledger = (() => { try { return JSON.parse(localStorage.getItem("shopping-list:cookigram-transfers:v1") || "{}"); } catch { return {}; } })();
-  const done = ledger[transfer.transferId];
+  const storageRefusal = "Données locales illisibles : action bloquée. Données conservées.";
+  let done = false;
+  try {
+    const ledger = JSON.parse(localStorage.getItem("shopping-list:cookigram-transfers:v1") ?? "{}");
+    if (!ledger || typeof ledger !== "object" || Array.isArray(ledger)) throw new Error("ledger");
+    // This is only an indication for the preview. The mutation path validates
+    // the complete ledger again before any write.
+    if (Object.hasOwn(ledger, transfer.transferId)) {
+      if (!Array.isArray(ledger[transfer.transferId]?.added)) throw new Error("ledger record");
+      done = true;
+    }
+  } catch {
+    status.textContent = "Registre local illisible. Vérifiez vos données avant de continuer.";
+  }
   $("#transfer-summary").textContent = `${transfer.items.length} article${transfer.items.length === 1 ? "" : "s"} proposé${transfer.items.length === 1 ? "" : "s"}. Votre liste actuelle sera conservée.`;
   const list = $("#transfer-items");
   for (const item of transfer.items) {
@@ -870,7 +882,10 @@ function initTransferReceiver() {
         : `${result.added.length} ajouté${result.added.length === 1 ? "" : "s"}, ${result.skipped} doublon${result.skipped === 1 ? " ignoré" : "s ignorés"}.`;
       confirm.hidden = true;
       undo.hidden = result.alreadyApplied;
-    } catch { status.textContent = "Import impossible. Votre liste n’a pas été remplacée."; }
+    } catch (error) {
+      status.textContent = error?.code === "COOKILIST_UNCERTAIN_TRANSFER_STORAGE"
+        ? storageRefusal : "Import impossible. Votre liste n’a pas été remplacée.";
+    }
   });
   cancel?.addEventListener("click", () => { panel.hidden = true; });
   undo?.addEventListener("click", () => {
@@ -880,7 +895,10 @@ function initTransferReceiver() {
       status.textContent = `${count} article${count === 1 ? " retiré" : "s retirés"} de cet import.`;
       undo.hidden = true;
       confirm.hidden = false;
-    } catch { status.textContent = "Annulation impossible."; }
+    } catch (error) {
+      status.textContent = error?.code === "COOKILIST_UNCERTAIN_TRANSFER_STORAGE"
+        ? storageRefusal : "Annulation impossible.";
+    }
   });
 }
 
