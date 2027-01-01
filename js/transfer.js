@@ -1,6 +1,6 @@
 /* CookiGram → CookiList explicit transfer receiver, contract v1. */
 import {
-  STORE_KEYS, getItems, createId, normalizeName, frequencySnapshotAfterAdds,
+  STORE_KEYS, createId, normalizeName, frequencySnapshotAfterAdds,
   emitStoreChange,
 } from "./store.js";
 
@@ -70,19 +70,36 @@ export const parseTransferHash = (hash) => {
   return validateTransfer(parsed);
 };
 
-const parseLedger = (raw) => {
-  try {
-    const value = JSON.parse(raw || "{}");
-    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  } catch { return {}; }
-};
+const uncertainStorage = () => Object.assign(new Error("transfer: uncertain local data"), {
+  code: "COOKILIST_UNCERTAIN_TRANSFER_STORAGE",
+});
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const isItem = (item) => isObject(item) && typeof item.id === "string" && typeof item.name === "string";
+const uniqueIds = (items) => new Set(items.map(({ id }) => id)).size === items.length;
 
-const parseFrequency = (raw) => {
-  try {
-    const value = JSON.parse(raw || "{}");
-    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  } catch { return {}; }
+// Mutations must use the exact raw persisted snapshot, not the forgiving
+// UI read path (which filters unknown rows or turns unreadable data into []).
+const parseSnapshot = (raw, fallback, isValid) => {
+  let value;
+  try { value = raw == null ? fallback : JSON.parse(raw); }
+  catch { throw uncertainStorage(); }
+  if (!isValid(value)) throw uncertainStorage();
+  return value;
 };
+const parseItems = (raw) => parseSnapshot(raw, [], (items) =>
+  Array.isArray(items) && items.every(isItem) && uniqueIds(items));
+const parseLedger = (raw) => parseSnapshot(raw, {}, (ledger) =>
+  isObject(ledger) && Object.values(ledger).every((record) =>
+    isObject(record) && Number.isFinite(record.completedAt) && Array.isArray(record.added)
+    && record.added.every((ref) => isObject(ref) && typeof ref.id === "string"
+      && isItem(ref.item) && ref.item.id === ref.id)
+    && uniqueIds(record.added)));
+const parseFrequency = (raw) => parseSnapshot(raw, {}, (frequency) =>
+  isObject(frequency) && Object.values(frequency).every((record) =>
+    isObject(record) && typeof record.name === "string"
+    && (record.slug == null || typeof record.slug === "string")
+    && Number.isSafeInteger(record.count) && record.count >= 0
+    && Number.isFinite(record.lastUsedAt)));
 
 const persistWithRollback = (storage, writes, previousValues) => {
   const attempted = [];
@@ -111,15 +128,14 @@ const persistWithRollback = (storage, writes, previousValues) => {
 
 export const applyTransfer = (transfer, {
   storage = globalThis.localStorage,
-  getCurrentItems = getItems,
+  getCurrentItems,
 } = {}) => {
   const safe = validateTransfer(transfer);
   const previousLedger = storage.getItem(TRANSFER_LEDGER_KEY);
   const ledger = parseLedger(previousLedger);
-  if (ledger[safe.transferId]) return { alreadyApplied: true, added: [], skipped: safe.items.length };
+  if (Object.hasOwn(ledger, safe.transferId)) return { alreadyApplied: true, added: [], skipped: safe.items.length };
   const previousItems = storage.getItem(STORE_KEYS.items);
-  const previousFrequency = storage.getItem(STORE_KEYS.frequency);
-  const currentItems = getCurrentItems();
+  const currentItems = parseItems(previousItems);
   const nextItems = [...currentItems];
   const added = [];
   let skipped = 0;
@@ -144,10 +160,19 @@ export const applyTransfer = (transfer, {
     added.push({ id: item.id, item });
   }
 
-  const nextFrequency = frequencySnapshotAfterAdds(
-    added.map(({ item }) => ({ name: item.name, slug: item.slug })),
-    parseFrequency(previousFrequency),
-  );
+  // Only an actual addition updates ranking. Validate that snapshot before
+  // any list/ledger writes; preserve additive fields on retained records.
+  const previousFrequency = added.length ? storage.getItem(STORE_KEYS.frequency) : null;
+  let nextFrequency;
+  if (added.length) {
+    const frequency = parseFrequency(previousFrequency);
+    nextFrequency = frequencySnapshotAfterAdds(
+      added.map(({ item }) => ({ name: item.name, slug: item.slug })), frequency,
+    );
+    for (const key of Object.keys(nextFrequency)) {
+      if (Object.hasOwn(frequency, key)) nextFrequency[key] = { ...frequency[key], ...nextFrequency[key] };
+    }
+  }
   ledger[safe.transferId] = { added, completedAt: Date.now() };
   const previousValues = new Map([
     [STORE_KEYS.items, previousItems],
@@ -159,22 +184,23 @@ export const applyTransfer = (transfer, {
     [TRANSFER_LEDGER_KEY, JSON.stringify(ledger)],
     ...(added.length ? [[STORE_KEYS.frequency, JSON.stringify(nextFrequency)]] : []),
   ];
+  const mirror = getCurrentItems?.();
   persistWithRollback(storage, writes, previousValues);
-  currentItems.splice(0, currentItems.length, ...nextItems);
+  mirror?.splice(0, mirror.length, ...nextItems);
   for (const { id } of added) emitStoreChange("items:add", { id });
   return { alreadyApplied: false, added, skipped };
 };
 
 export const undoTransfer = (transferId, {
   storage = globalThis.localStorage,
-  getCurrentItems = getItems,
+  getCurrentItems,
 } = {}) => {
   const previousLedger = storage.getItem(TRANSFER_LEDGER_KEY);
   const ledger = parseLedger(previousLedger);
+  if (!Object.hasOwn(ledger, transferId)) return 0;
   const record = ledger[transferId];
-  if (!record) return 0;
   const previousItems = storage.getItem(STORE_KEYS.items);
-  const currentItems = getCurrentItems();
+  const currentItems = parseItems(previousItems);
   const removableIds = new Set((record.added ?? [])
     .filter((ref) => currentItems.some((item) => item.id === ref.id
       && JSON.stringify(item) === JSON.stringify(ref.item)))
@@ -189,8 +215,9 @@ export const undoTransfer = (transferId, {
     ...(removableIds.size ? [[STORE_KEYS.items, JSON.stringify(nextItems)]] : []),
     [TRANSFER_LEDGER_KEY, JSON.stringify(ledger)],
   ];
+  const mirror = getCurrentItems?.();
   persistWithRollback(storage, writes, previousValues);
-  currentItems.splice(0, currentItems.length, ...nextItems);
+  mirror?.splice(0, mirror.length, ...nextItems);
   for (const id of removableIds) emitStoreChange("items:remove", { id });
   return removableIds.size;
 };
